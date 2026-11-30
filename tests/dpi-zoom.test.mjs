@@ -748,7 +748,7 @@ test("compiled-probe-preferred-over-ps1: probeDpi selects compiled executable wh
   };
 
   const res = await probeDpi({
-    appHomeDir: "C:/Users/a5134005/.config/herdr-app",
+    appHomeDir: "%USERPROFILE%/.config/herdr-app",
     execFn: mockExec,
     state: { checked: false, method: null },
   });
@@ -785,7 +785,7 @@ test("csc-missing fallback: probeDpi falls back to powershell.exe when csc is mi
   };
 
   const res = await probeDpi({
-    appHomeDir: "C:/Users/a5134005/.config/herdr-app",
+    appHomeDir: "%USERPROFILE%/.config/herdr-app",
     execFn: mockExec,
     state: { checked: false, method: null },
   });
@@ -812,7 +812,7 @@ test("startup-exe-first: probeDpi runs dpi.exe directly and never spawns powersh
   };
 
   const res = await probeDpi({
-    appHomeDir: "C:/Users/a5134005/.config/herdr-app",
+    appHomeDir: "%USERPROFILE%/.config/herdr-app",
     execFn: mockExec,
     state: { checked: false, method: null },
   });
@@ -839,7 +839,7 @@ test("powershell-sticky: probeDpi goes straight to dpi.ps1 once the runner fell 
   };
 
   const res = await probeDpi({
-    appHomeDir: "C:/Users/a5134005/.config/herdr-app",
+    appHomeDir: "%USERPROFILE%/.config/herdr-app",
     execFn: mockExec,
     state: { checked: true, method: "powershell" },
   });

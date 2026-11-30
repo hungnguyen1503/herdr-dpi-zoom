@@ -1,0 +1,54 @@
+{
+  "title": "dpi-zoom",
+  "cols": 76,
+  "rows": 10,
+  "fontPx": 15,
+  "stepMs": 150,
+  "scenes": [
+    {
+      "lines": [
+        "  window      display-1 (150% dpi 144)",
+        "  zoom        0.8   source: user",
+        "  font_size   11.67 source: user",
+        "  cell        14 px",
+        "",
+        "# the same UI size on a 150% panel"
+      ],
+      "hold": 12
+    },
+    {
+      "lines": [
+        "  window      display-2 (100% dpi 96)",
+        "",
+        "  dragging the window to the other display...",
+        "",
+        "# no prompt needed; the mod sees the move"
+      ],
+      "hold": 10
+    },
+    {
+      "lines": [
+        "  window      display-2 (100% dpi 96)",
+        "  zoom        1.2   source: user (saved here)",
+        "  font_size   11.67 source: user (saved here)",
+        "  cell        20 px",
+        "",
+        "# each display keeps its own zoom"
+      ],
+      "hold": 12
+    },
+    {
+      "lines": [
+        "$ dpi-zoom status",
+        "",
+        "  dpi         96   reference dpi 144 (display-1)",
+        "  saved       zoom 1.2 · font 11.67 · source: user",
+        "  enabled     yes",
+        "",
+        "# the status probe, per-display values"
+      ],
+      "hold": 16,
+      "type": { "line": 0, "text": "dpi-zoom status" }
+    }
+  ]
+}

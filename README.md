@@ -1,6 +1,7 @@
 # DPI Zoom
 
 <p align="center">
+  <a href="https://github.com/hungnguyen1503/herdr-dpi-zoom/actions/workflows/ci.yml"><img alt="tests" src="https://github.com/hungnguyen1503/herdr-dpi-zoom/actions/workflows/ci.yml/badge.svg?branch=master"></a>
   <img alt="Node 22" src="https://img.shields.io/badge/Node-22-3C873A?logo=node.js&logoColor=white">
   <img alt="Herdr 0.1.18+" src="https://img.shields.io/badge/Herdr-0.1.18%2B-89b4fa">
   <a href="LICENSE"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -26,6 +27,8 @@ never starts, prompts or stops the app, never touches other setting keys, and
 never downloads anything.
 
 ## Features
+
+![dpi-zoom: a window crosses to a 100% display and its UI stays the same apparent size](docs/demo/dpi-zoom.gif)
 
 - **Cross-display zoom compensation.** A window move between displays of
   different DPI is detected the instant GPUI's logical root size changes — no
