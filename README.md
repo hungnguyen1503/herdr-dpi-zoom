@@ -269,7 +269,7 @@ herdr-app check .
 
 Expected: exits 0 and prints `check passed`.
 
-Unit test suite (60 tests):
+Unit test suite (61 tests):
 
 ```powershell
 node --test tests\dpi-zoom.test.mjs
@@ -277,6 +277,7 @@ node --test tests\dpi-zoom.test.mjs
 
 Covers:
 - Dual-key CAS writer preserving CRLF/LF, indentation, integer values
+- Single-key writes: a zoom-only update passes a null font target and leaves the user's `font_size` spelling byte-identical
 - Terminal cell font size calculation for the constant-cell invariant (font_size * zoom * dpi/96 = 14)
 - Per-display font ownership: a saved font survives cross-display moves, the invariant only re-derives the mod's own writes, a user font is preserved unless the cell would render badly
 - Edit capture independence: a font edit keeps the saved zoom and vice versa; the mod's own font write is never captured

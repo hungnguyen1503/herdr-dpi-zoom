@@ -1052,3 +1052,17 @@ test("store entry bounds: fontSize clamps at the font limits, junk drops the fie
   const orphan = upsertDisplay(blankStore(), displayKey(LAP), { fontSize: 13.5, ...LAP, now: 1 });
   assert.equal(orphan.displays[displayKey(LAP)], undefined);
 });
+
+test("zoom-only write leaves the user's font_size spelling byte-identical", async () => {
+  // Regression guard for the cross-display zoom change next to a preserved
+  // user font: passing a null font target must leave the key exactly as the
+  // user wrote it — no `12.72731` -> `12.7273` rounding, no `13` -> `13.0`.
+  const io = fakeIo('{\n  "zoom": 1.1,\n  "font_size": 12.72731\n}\n');
+  const out = await writeDisplaySettingsCas(io, "settings.json", { zoom: 0.8, fontSize: null });
+  assert.deepEqual(out, { status: "written" });
+  assert.equal(io.text, '{\n  "zoom": 0.8,\n  "font_size": 12.72731\n}\n');
+  const io2 = fakeIo('{\r\n  "zoom": 1.1,\r\n  "font_size": 13\r\n}\r\n');
+  const out2 = await writeDisplaySettingsCas(io2, "settings.json", { zoom: 1.2, fontSize: null });
+  assert.deepEqual(out2, { status: "written" });
+  assert.equal(io2.text, '{\r\n  "zoom": 1.2,\r\n  "font_size": 13\r\n}\r\n', "integer spelling survives");
+});

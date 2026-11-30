@@ -729,17 +729,28 @@ export default class DpiZoom extends View {
         targetFontSize != null &&
         (observedFont == null || Math.abs(targetFontSize - observedFont) >= 0.005);
 
+      // Write only the key that actually moved: splicing a within-tolerance
+      // value would reformat the user's own spelling (`13` -> `13.0`,
+      // `12.72731` -> `12.7273`) on the way past, violating "a preserved
+      // user font is never rewritten just because the display changed".
       if (state.enabled && (zoomDiff || fontDiff)) {
-        const outcome = await applyTarget(targetZoom, targetFontSize);
+        const outcome = await applyTarget(
+          zoomDiff ? targetZoom : null,
+          fontDiff ? targetFontSize : null,
+        );
         if (outcome.status === "written") {
-          writtenZoom = targetZoom;
-          writtenFont = targetFontSize;
           this.lastWriteAt = Date.now();
-          // The file now holds exactly what we wrote; record both transitions
-          // so the next observation sees "same", and a later poll never
-          // mistakes our own write for a user edit.
-          this.lastKnownZoom = targetZoom;
-          this.lastKnownFont = targetFontSize;
+          if (zoomDiff) {
+            writtenZoom = targetZoom;
+            // The file now holds exactly what we wrote; record the
+            // transition so the next observation sees "same", and a later
+            // poll never mistakes our own write for a user edit.
+            this.lastKnownZoom = targetZoom;
+          }
+          if (fontDiff) {
+            writtenFont = targetFontSize;
+            this.lastKnownFont = targetFontSize;
+          }
         }
       }
 
