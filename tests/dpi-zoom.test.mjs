@@ -38,7 +38,7 @@ import {
   writeDisplaySettingsCas,
   writeZoomCas,
   zoomFromText,
-} from "../zoom.js";
+} from "../mods/dpi-zoom/zoom.js";
 
 // A snapshot of the real ~/.config/herdr-app/settings.json taken on this
 // laptop while it used CRLF line endings and `1.0` spellings, so a round-trip
