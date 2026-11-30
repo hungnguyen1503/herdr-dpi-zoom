@@ -5,15 +5,18 @@
 // through window(). So the bundled dpi probe asks user32 directly
 // (GetDpiForWindow) for the herdr-app window and reports DPI and geometry.
 //
-// Per-display zoom ownership:
-// Zoom belongs to the user, per display. The mod ships no table of guesses
-// keyed to monitor sizes; it learns each display's zoom from the user's own
-// edits to settings.json (or an explicit "DPI Zoom: Pin"), and stores them in
-// dpi-zoom.json under the app home, keyed by display GUID + resolution + DPI.
-// When the window settles on a display, the precedence is: the value saved
-// for that display -> the auto-detect formula (refZoom * refDpi / dpi) -> 1.0.
-// font_size is always recalculated as 14 * 96 / (zoom * dpi) so the terminal
-// cell keeps one device-pixel size on every display.
+// Per-display ownership:
+// Zoom AND font size belong to the user, per display. The mod ships no table
+// of guesses keyed to monitor sizes; it learns each display's values from the
+// user's own edits to settings.json (or an explicit "DPI Zoom: Pin"), and
+// stores them in dpi-zoom.json under the app home, keyed by display
+// GUID + resolution + DPI. When the window settles on a display, zoom follows:
+// the value saved for that display -> the auto-detect formula
+// (refZoom * refDpi / dpi) -> 1.0. font_size follows: the font saved for that
+// display -> the cell invariant 14 * 96 / (zoom * dpi) when the file's current
+// font is one the mod itself wrote -> otherwise the font already in
+// settings.json is preserved (never rewritten just because the display
+// changed), unless the cell it implies renders badly.
 
 import { View, div } from "gpui-kit";
 import {
@@ -45,7 +48,9 @@ import {
   displayKey,
   ensureProbeRunner,
   findDisplayEntry,
+  formatFontSize,
   formatZoom,
+  fontSizeFromText,
   migrateLegacyDisplays,
   parseStoreText,
   probeDpi,
@@ -73,9 +78,12 @@ export {
   displayKey,
   ensureProbeRunner,
   findDisplayEntry,
+  fontSizeFromText,
+  formatFontSize,
   migrateLegacyDisplays,
   normalizeStore,
   parseStoreText,
+  pickFontSize,
   probeDpi,
   removeDisplay,
   resolveDisplayTarget,
@@ -189,6 +197,16 @@ function fileZoom(raw) {
   if (raw == null) return null;
   try {
     return zoomFromText(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** The font_size a settings.json text holds (null when absent or unreadable). */
+function fileFontSize(raw) {
+  if (raw == null) return null;
+  try {
+    return fontSizeFromText(raw);
   } catch {
     return null;
   }
@@ -317,11 +335,18 @@ export default class DpiZoom extends View {
     // lastKnownZoom: the last settings.json zoom this process observed; the
     // transition counter that separates our own writes from user edits.
     this.lastKnownZoom = null;
+    // Font bookkeeping mirrors the zoom one, fully independent: the mod's own
+    // font writes must never be captured as user values, and user font edits
+    // must be. lastKnownFont is null before the first observation; the font
+    // the mod last wrote lives in shared state as lastFontSize.
+    this.lastKnownFont = null;
     // lastIdentity: {guid,w,h,dpi} of the most recent probe with a complete
     // display identity; a user edit is attributed to it.
     this.lastIdentity = null;
-    // pendingUserZoom: an edit seen while no identity exists, held briefly.
+    // pendingUserZoom/pendingUserFont: edits seen while no identity exists,
+    // held briefly.
     this.pendingUserZoom = null;
+    this.pendingUserFont = null;
     this.status = "Starting";
 
     // `herdr-app check` runs init() without a window and with real exec():
@@ -354,7 +379,7 @@ export default class DpiZoom extends View {
         }
       }
       const raw = await readTextFile(settingsPath()).catch(() => null);
-      await this.observeSettingsZoom(fileZoom(raw), timerCx);
+      await this.observeSettingsFile(fileZoom(raw), fileFontSize(raw), timerCx);
     });
 
     // Startup probe to capture initial display state and seed geometry baseline.
@@ -408,52 +433,91 @@ export default class DpiZoom extends View {
     notify({ title: "DPI Zoom", body: message, level: "warning" });
   }
 
-  /** Saves a zoom as the owned value of the given display identity. */
-  async saveUserZoom(zoom, identity, source) {
+  /**
+   * Saves the user-owned value(s) for the given display identity. Fields
+   * left null keep whatever the entry already held, so a font capture never
+   * rewrites the saved zoom and a zoom capture never drops the saved font.
+   */
+  async saveUserValues(identity, { zoom = null, fontSize = null }, source) {
     const key = displayKey(identity);
     if (!key) return false;
     const outcome = await mutateStore((store) =>
-      upsertDisplay(store, key, { zoom, source, ...identity, now: Date.now() })
+      upsertDisplay(store, key, { zoom, fontSize, source, ...identity, now: Date.now() })
     );
     return outcome.status === "written";
   }
 
   /**
-   * Second pair of eyes on settings.json between probes. A user zoom edit
-   * usually arrives through the resize it causes (settle probe path), but an
-   * edit that lands without a probe — or during the debounce window of an
-   * earlier one — is caught here. The classification is identical to
+   * Second pair of eyes on settings.json between probes. A user edit usually
+   * arrives through the resize it causes (settle probe path), but an edit
+   * that lands without a probe — or during the debounce window of an earlier
+   * one — is caught here. Both `zoom` and `font_size` are judged, each with
+   * its own lastKnown/lastApplied pair, so the mod's own writes to either
+   * value are never mistaken for edits. The classification is identical to
    * runProbe's, so the two paths cannot double-record: whichever observes
-   * the transition first moves lastKnownZoom, and the other sees "same".
+   * the transition first moves the lastKnown value, and the other sees
+   * "same".
    */
-  async observeSettingsZoom(observed, cx) {
-    if (observed == null) return;
+  async observeSettingsFile(observedZoom, observedFont, cx) {
     // The startup probe owns the first observation: it judges the file against
-    // the persisted last-applied value with a display identity in hand.
+    // the persisted last-applied values with a display identity in hand.
     if (this.lastKnownZoom == null) return;
-    const verdict = classifyZoomChange(observed, {
-      lastKnownZoom: this.lastKnownZoom,
-      lastAppliedZoom: readState().lastApplied,
-    });
-    if (verdict === "same" || verdict === "unknown") return;
-    if (verdict === "self-write" || verdict === "init" || verdict === "startup-edit") {
-      this.lastKnownZoom = observed;
-      return;
-    }
-    // "user-edit": the file moved mid-session to a number we did not write.
-    this.lastKnownZoom = observed;
-    if (this.lastIdentity) {
-      if (await this.saveUserZoom(observed, this.lastIdentity, "user")) {
-        notify({
-          title: "DPI Zoom",
-          body: `Recorded zoom ${formatZoom(observed)} as this display's own value.`,
-          level: "info",
-        });
+    const state = readState();
+    if (observedZoom != null) {
+      const verdict = classifyZoomChange(observedZoom, {
+        lastKnownZoom: this.lastKnownZoom,
+        lastAppliedZoom: state.lastApplied,
+      });
+      if (verdict !== "same" && verdict !== "unknown") {
+        this.lastKnownZoom = observedZoom;
+        // "startup-edit" is left for the probe path, which deduplicates it
+        // against the store before capturing.
+        if (verdict === "user-edit") {
+          if (this.lastIdentity) {
+            if (await this.saveUserValues(this.lastIdentity, { zoom: observedZoom }, "user")) {
+              notify({
+                title: "DPI Zoom",
+                body: `Recorded zoom ${formatZoom(observedZoom)} as this display's own value.`,
+                level: "info",
+              });
+            }
+            // Re-run so the settle honors the new zoom (and the font tiers).
+            this.scheduleSettleProbe(cx, "user", SETTLE_MS);
+          } else {
+            this.pendingUserZoom = { zoom: observedZoom, dpi: 0, at: Date.now() };
+          }
+        }
       }
-      // Re-run so font_size follows the new zoom under the cell invariant.
-      this.scheduleSettleProbe(cx, "user", SETTLE_MS);
-    } else {
-      this.pendingUserZoom = { zoom: observed, dpi: 0, at: Date.now() };
+    }
+    if (observedFont != null && this.lastKnownFont != null) {
+      const verdict = classifyZoomChange(observedFont, {
+        lastKnownZoom: this.lastKnownFont,
+        lastAppliedZoom: state.lastFontSize,
+      });
+      if (verdict !== "same" && verdict !== "unknown") {
+        this.lastKnownFont = observedFont;
+        if (verdict === "user-edit") {
+          if (this.lastIdentity) {
+            // Seed a brand-new entry with the file's current zoom: the user
+            // chose this font while that zoom was in force. An existing entry
+            // keeps its own saved zoom untouched.
+            const { store } = await loadStoreFile();
+            const seed = store ? findDisplayEntry(store, this.lastIdentity) : null;
+            if (await this.saveUserValues(this.lastIdentity, {
+              zoom: seed ? null : currentZoom(),
+              fontSize: observedFont,
+            }, "user")) {
+              notify({
+                title: "DPI Zoom",
+                body: `Recorded font size ${formatFontSize(observedFont)} as this display's own value.`,
+                level: "info",
+              });
+            }
+          } else {
+            this.pendingUserFont = { fontSize: observedFont, dpi: 0, at: Date.now() };
+          }
+        }
+      }
     }
   }
 
@@ -512,10 +576,33 @@ export default class DpiZoom extends View {
           this.pendingUserZoom = null;
         } else if (key && sameDpi) {
           this.pendingUserZoom = null;
-          if (await this.saveUserZoom(pending.zoom, identity, "user")) {
+          if (await this.saveUserValues(identity, { zoom: pending.zoom }, "user")) {
             notify({
               title: "DPI Zoom",
               body: `Recorded zoom ${formatZoom(pending.zoom)} as this display's own value.`,
+              level: "info",
+            });
+          }
+        }
+      }
+      if (this.pendingUserFont) {
+        const pending = this.pendingUserFont;
+        const fresh = Date.now() - pending.at <= PENDING_USER_MS;
+        const sameDpi = pending.dpi === 0 || pending.dpi === probe.dpi;
+        if (!fresh) {
+          this.pendingUserFont = null;
+        } else if (key && sameDpi) {
+          this.pendingUserFont = null;
+          const seedNow = fileFontSize(raw);
+          const { store: pre } = await loadStoreFile();
+          const seed = pre && findDisplayEntry(pre, identity);
+          if (await this.saveUserValues(identity, {
+            zoom: seed ? null : fileZoom(raw),
+            fontSize: pending.fontSize ?? seedNow,
+          }, "user")) {
+            notify({
+              title: "DPI Zoom",
+              body: `Recorded font size ${formatFontSize(pending.fontSize ?? seedNow)} as this display's own value.`,
               level: "info",
             });
           }
@@ -543,7 +630,7 @@ export default class DpiZoom extends View {
         Object.values(store.displays).some((e) => e.zoom === observed);
       if ((verdict === "user-edit" || verdict === "startup-edit") && observed != null && !residual) {
         if (key) {
-          if (await this.saveUserZoom(observed, identity, "user")) {
+          if (await this.saveUserValues(identity, { zoom: observed }, "user")) {
             notify({
               title: "DPI Zoom",
               body: `Recorded zoom ${formatZoom(observed)} as this display's own value.`,
@@ -559,6 +646,39 @@ export default class DpiZoom extends View {
       }
       if (observed != null) this.lastKnownZoom = observed;
 
+      // The same verdict machinery runs for font_size, with its own
+      // lastKnown/lastApplied pair, so a font the mod derived and wrote is
+      // never captured as a user value — and a font the user typed is.
+      const observedFont = fileFontSize(raw);
+      const fontVerdict = classifyZoomChange(observedFont, {
+        lastKnownZoom: this.lastKnownFont,
+        lastAppliedZoom: state.lastFontSize,
+      });
+      // As with zoom: a first-observation font that already belongs to a
+      // saved display is a cross-session move leftover, not an edit here.
+      const fontResidual =
+        fontVerdict === "startup-edit" &&
+        Object.values(store.displays).some((e) => e.fontSize === observedFont);
+      if ((fontVerdict === "user-edit" || fontVerdict === "startup-edit") && observedFont != null && !fontResidual) {
+        if (key) {
+          const seed = findDisplayEntry(store, identity);
+          if (await this.saveUserValues(identity, {
+            zoom: seed ? null : observed,
+            fontSize: observedFont,
+          }, "user")) {
+            notify({
+              title: "DPI Zoom",
+              body: `Recorded font size ${formatFontSize(observedFont)} as this display's own value.`,
+              level: "info",
+            });
+            store = (await loadStoreFile()).store ?? store;
+          }
+        } else {
+          this.pendingUserFont = { fontSize: observedFont, dpi: probe.dpi, at: Date.now() };
+        }
+      }
+      if (observedFont != null) this.lastKnownFont = observedFont;
+
       const resolved = resolveDisplayTarget({
         store,
         guid,
@@ -567,6 +687,11 @@ export default class DpiZoom extends View {
         h: probe.h,
         refZoom,
         refDpi,
+        currentFont: observedFont,
+        // The recalibrate-local copy: after a re-baseline the file's current
+        // font is no longer treated as one the mod owns, so a user's number
+        // survives the recalibration.
+        lastAppliedFont: lastFontSize,
       });
 
       // A fuzzy hit is this display's value recorded under an older identity
@@ -575,6 +700,7 @@ export default class DpiZoom extends View {
         const moved = await mutateStore((s) =>
           upsertDisplay(removeDisplay(s, resolved.displayKey), key, {
             zoom: resolved.matchedEntry.zoom,
+            fontSize: resolved.matchedEntry.fontSize ?? null,
             source: resolved.matchedEntry.source,
             ...identity,
             note: resolved.matchedEntry.note ?? null,
@@ -596,7 +722,12 @@ export default class DpiZoom extends View {
       let writtenZoom = null;
       let writtenFont = null;
       const zoomDiff = Math.abs(targetZoom - zoomNow) >= ZOOM_STEP;
-      const fontDiff = targetFontSize != null && Math.abs(targetFontSize - fontNow) >= 0.005;
+      // Judge the font against the file's own number (null = key absent),
+      // not the in-memory settings(): a preserved or already-saved value must
+      // leave settings.json byte-identical.
+      const fontDiff =
+        targetFontSize != null &&
+        (observedFont == null || Math.abs(targetFontSize - observedFont) >= 0.005);
 
       if (state.enabled && (zoomDiff || fontDiff)) {
         const outcome = await applyTarget(targetZoom, targetFontSize);
@@ -604,10 +735,11 @@ export default class DpiZoom extends View {
           writtenZoom = targetZoom;
           writtenFont = targetFontSize;
           this.lastWriteAt = Date.now();
-          // The file now holds exactly what we wrote; record it so the next
-          // observation sees "same", and a later poll never mistakes our own
-          // write for a user edit.
+          // The file now holds exactly what we wrote; record both transitions
+          // so the next observation sees "same", and a later poll never
+          // mistakes our own write for a user edit.
           this.lastKnownZoom = targetZoom;
+          this.lastKnownFont = targetFontSize;
         }
       }
 
@@ -689,6 +821,8 @@ export default class DpiZoom extends View {
         const probe = await hostProbeDpi();
         const guid = await readWindowDisplayGuid();
         const zoomNow = currentZoom();
+        const raw = await readTextFile(settingsPath()).catch(() => null);
+        const fontNow = fileFontSize(raw) ?? currentFontSize();
         const identity = { guid, dpi: probe.dpi, w: probe.w, h: probe.h };
         const key = displayKey(identity);
         if (!key) {
@@ -699,11 +833,11 @@ export default class DpiZoom extends View {
           });
           return;
         }
-        const saved = await this.saveUserZoom(zoomNow, identity, "pin");
+        const saved = await this.saveUserValues(identity, { zoom: zoomNow, fontSize: fontNow }, "pin");
         notify({
           title: "DPI Zoom",
           body: saved
-            ? `Saved zoom ${formatZoom(zoomNow)} as this display's own value (${probe.dpi} dpi, ${probe.w}x${probe.h}).`
+            ? `Saved zoom ${formatZoom(zoomNow)} and font ${formatFontSize(fontNow)} as this display's own values (${probe.dpi} dpi, ${probe.w}x${probe.h}).`
             : "Could not write dpi-zoom.json; nothing saved.",
           level: saved ? "info" : "warning",
         });
@@ -727,7 +861,9 @@ export default class DpiZoom extends View {
       const identity = this.lastIdentity || { guid, dpi: state.lastDpi, w: 0, h: 0 };
       const found = store ? findDisplayEntry(store, identity) : null;
       const savedDesc = found
-        ? `${formatZoom(found.entry.zoom)} (source: ${found.entry.source}, matched ${found.how})`
+        ? `zoom ${formatZoom(found.entry.zoom)}, font ${
+            found.entry.fontSize != null ? formatFontSize(found.entry.fontSize) : "auto (invariant)"
+          } (source: ${found.entry.source}, matched ${found.how})`
         : "none yet — auto-detect or 1.0 applies";
       notify({
         title: "DPI Zoom",

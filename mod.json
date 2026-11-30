@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "place": "none",
   "focusable": false,
   "title": "DPI Zoom",
@@ -19,14 +19,14 @@
     {
       "title": "DPI Zoom: Pin",
       "command": "dpi-zoom.pin",
-      "about": "Save the current zoom as this display's own value, so it is reapplied on this display instead of auto-detected",
-      "words": "dpi scale monitor zoom pin save display own"
+      "about": "Save the current zoom and font size as this display's own values, so they are reapplied on this display instead of auto-detected or recomputed",
+      "words": "dpi scale monitor zoom font pin save display own"
     },
     {
       "title": "DPI Zoom: Status",
       "command": "dpi-zoom.status",
-      "about": "Probe the window's DPI and report this display's saved zoom and its source, the fallback reference, and state",
-      "words": "dpi scale monitor zoom status"
+      "about": "Probe the window's DPI and report this display's saved zoom and font size and their source, the fallback reference, and state",
+      "words": "dpi scale monitor zoom font status"
     }
   ]
 }

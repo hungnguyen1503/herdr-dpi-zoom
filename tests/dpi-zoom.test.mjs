@@ -885,3 +885,170 @@ test("do-not-swallow-after-write: debounce protects against self-induced resize 
   // 400 ms after write: not debounced
   assert.equal(shouldDebounceResize(writeAt, writeAt + 400, debounceMs), false);
 });
+
+// --- font_size user ownership (2.1.0) ---
+
+test("cross-display move keeps the per-display font, not the other display's invariant", () => {
+  let store = blankStore();
+  store = upsertDisplay(store, displayKey(LAP), { zoom: 0.8, fontSize: 12.0, source: "user", ...LAP, now: 10 });
+  store = upsertDisplay(store, displayKey(EXT), { zoom: 1.2, fontSize: 16.5, source: "user", ...EXT, now: 20 });
+  // Settling on the laptop: its own saved 12.0 answers even though the file
+  // still holds the external display's 16.5 and the invariant would say
+  // 11.6667 at 0.8 zoom / 144 dpi.
+  const lap = resolveDisplayTarget({
+    ...LAP, store, refZoom: 1.5, refDpi: 96, currentFont: 16.5, lastAppliedFont: 13.3333,
+  });
+  assert.equal(lap.zoom, 0.8);
+  assert.equal(lap.fontSize, 12.0);
+  assert.equal(lap.fontSource, "user");
+  // Settling on the external monitor keeps its own 16.5, not the laptop's
+  // font and not the laptop-derived invariant 11.6667.
+  const ext = resolveDisplayTarget({
+    ...EXT, store, refZoom: 1.5, refDpi: 96, currentFont: 12.0, lastAppliedFont: 11.6667,
+  });
+  assert.equal(ext.zoom, 1.2);
+  assert.equal(ext.fontSize, 16.5);
+  assert.equal(ext.fontSource, "user");
+});
+
+test("user font edit is captured: verdict plus zoom-preserving store merge", () => {
+  // Mid-session, the file's font moved to a number the mod did not write.
+  assert.equal(
+    classifyZoomChange(13.5, { lastKnownZoom: 12.7273, lastAppliedZoom: 12.7273 }),
+    "user-edit",
+  );
+  let store = blankStore();
+  store = upsertDisplay(store, displayKey(LAP), { zoom: 0.8, fontSize: 12.7273, source: "user", ...LAP, now: 10 });
+  // Capturing the font edit must not rewrite the saved zoom or source.
+  store = upsertDisplay(store, displayKey(LAP), { fontSize: 13.5, ...LAP, now: 30 });
+  const e = store.displays[displayKey(LAP)];
+  assert.equal(e.fontSize, 13.5);
+  assert.equal(e.zoom, 0.8);
+  assert.equal(e.source, "user");
+  // And a later zoom capture must not drop the saved font.
+  store = upsertDisplay(store, displayKey(LAP), { zoom: 0.9, source: "user", ...LAP, now: 40 });
+  assert.equal(store.displays[displayKey(LAP)].fontSize, 13.5);
+  assert.equal(store.displays[displayKey(LAP)].zoom, 0.9);
+});
+
+test("the mod's own font write is never captured as a user value", () => {
+  // Observation right after the mod's derived write landed mid-session.
+  assert.equal(
+    classifyZoomChange(11.6667, { lastKnownZoom: 12.7273, lastAppliedZoom: 11.6667 }),
+    "self-write",
+  );
+  // Unchanged since the last observation.
+  assert.equal(
+    classifyZoomChange(11.6667, { lastKnownZoom: 11.6667, lastAppliedZoom: 11.6667 }),
+    "same",
+  );
+  // Fresh process, the file still holds the persisted mod write: carry-over.
+  assert.equal(
+    classifyZoomChange(11.6667, { lastKnownZoom: null, lastAppliedZoom: 11.6667 }),
+    "init",
+  );
+  // Resolution side: a mod-owned font re-derives under the invariant for the
+  // new zoom/DPI — it is not mistaken for a saved user value.
+  const t = resolveDisplayTarget({
+    ...EXT, store: blankStore(), refZoom: 1.2, refDpi: 96, currentFont: 13.3333, lastAppliedFont: 13.3333,
+  });
+  assert.equal(t.fontSource, "derived");
+  assert.equal(t.fontSize, computeFontSize(1.2, 96)); // 11.6667
+});
+
+test("unowned font preservation: user number survives the move, wild cells fall to the invariant", () => {
+  // A font the mod never wrote (user-chosen or pristine config) is kept
+  // across a display change while the terminal cell still renders:
+  // zoom 1.2 at 96 dpi with font 16.0 gives a 19.2 px cell, inside [7, 28].
+  const keep = resolveDisplayTarget({
+    ...EXT, store: blankStore(), refZoom: 1.2, refDpi: 96, currentFont: 16.0, lastAppliedFont: 11.6667,
+  });
+  assert.equal(keep.fontSize, 16.0);
+  assert.equal(keep.fontSource, "preserved");
+  // A font whose cell exceeds the 28 px ceiling genuinely needs the
+  // invariant for correct rendering, so it is rewritten.
+  const wild = resolveDisplayTarget({
+    ...EXT, store: blankStore(), refZoom: 1.2, refDpi: 96, currentFont: 50.0, lastAppliedFont: 11.6667,
+  });
+  assert.equal(wild.fontSource, "derived");
+  assert.equal(wild.fontSize, computeFontSize(1.2, 96));
+  // A foreign display's derived value left in the file is not mod-owned on
+  // this display: unknown provenance, cell renders — preserved, not re-rolled.
+  const foreign = resolveDisplayTarget({
+    ...EXT, store: blankStore(), refZoom: 1.2, refDpi: 96, currentFont: 11.6667, lastAppliedFont: null,
+  });
+  assert.equal(foreign.fontSource, "preserved");
+});
+
+test("old store without fontSize migrates: parses, round-trips, and gains the field later", () => {
+  // A dpi-zoom.json exactly as 2.0.0 wrote it: no fontSize anywhere.
+  const oldText = JSON.stringify(
+    {
+      version: 1,
+      displays: {
+        [displayKey(LAP)]: {
+          zoom: 0.8, updatedAt: 1764470000000, source: "user",
+          guid: LAP.guid, dpi: LAP.dpi, w: LAP.w, h: LAP.h,
+        },
+      },
+    },
+    null,
+    2,
+  ) + "\n";
+  const store = parseStoreText(oldText);
+  assert.ok(store, "the old file parses");
+  const e = store.displays[displayKey(LAP)];
+  assert.equal(e.zoom, 0.8);
+  assert.equal(e.fontSize, undefined);
+  // A font capture later adds the field; serialize round-trips it.
+  const updated = upsertDisplay(store, displayKey(LAP), { fontSize: 13.5, ...LAP, now: e.updatedAt + 1 });
+  assert.equal(updated.displays[displayKey(LAP)].zoom, 0.8);
+  assert.equal(updated.displays[displayKey(LAP)].fontSize, 13.5);
+  assert.equal(parseStoreText(serializeStore(updated)).displays[displayKey(LAP)].fontSize, 13.5);
+  // First settle on the upgraded store with a mod-owned font in the file:
+  // re-derivation equals the file value, so nothing moves.
+  const keep = resolveDisplayTarget({
+    ...LAP, store, refZoom: 1.5, refDpi: 96, currentFont: 11.6667, lastAppliedFont: 11.6667,
+  });
+  assert.equal(keep.fontSize, 11.6667);
+  assert.equal(keep.fontSource, "derived");
+});
+
+test("no-change settle leaves settings.json byte-identical", async () => {
+  // The engineer's own font on a display with a saved entry: every tier of
+  // the resolution says "keep", and the CAS writer refuses to touch a file
+  // that already holds the targets.
+  const store = upsertDisplay(blankStore(), displayKey(EXT), {
+    zoom: 1.2, fontSize: 13.3333, source: "user", ...EXT, now: 5,
+  });
+  const t = resolveDisplayTarget({
+    ...EXT, store, refZoom: 1.2, refDpi: 96, currentFont: 13.3333, lastAppliedFont: 13.3333,
+  });
+  assert.equal(t.zoom, 1.2);
+  assert.equal(t.fontSize, 13.3333);
+  assert.equal(t.fontSource, "user");
+  const io = fakeIo(REAL_LF);
+  const out = await writeDisplaySettingsCas(io, "settings.json", { zoom: t.zoom, fontSize: t.fontSize });
+  assert.deepEqual(out, { status: "already" });
+  assert.equal(io.writes.length, 0);
+  assert.equal(io.text, REAL_LF, "byte-identical");
+});
+
+test("store entry bounds: fontSize clamps at the font limits, junk drops the field", () => {
+  const s = normalizeStore({
+    displays: {
+      big: { zoom: 1, fontSize: 500 },
+      small: { zoom: 1, fontSize: 0.5 },
+      str: { zoom: 1, fontSize: "13" },
+      neg: { zoom: 1, fontSize: -4 },
+    },
+  });
+  assert.equal(s.displays.big.fontSize, 72);
+  assert.equal(s.displays.small.fontSize, 4);
+  assert.equal(s.displays.str.fontSize, undefined);
+  assert.equal(s.displays.neg.fontSize, undefined);
+  // A font-only upsert on an unknown display cannot form a valid entry:
+  // dropped, never written as a zoom-less record.
+  const orphan = upsertDisplay(blankStore(), displayKey(LAP), { fontSize: 13.5, ...LAP, now: 1 });
+  assert.equal(orphan.displays[displayKey(LAP)], undefined);
+});

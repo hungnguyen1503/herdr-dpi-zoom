@@ -6,13 +6,21 @@ export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 3.0;
 export const ZOOM_STEP = 0.05;
 
+// Sane bounds for a stored or spliced font_size; anything outside is coerced
+// back or dropped rather than trusted into settings.json.
+export const MIN_FONT_SIZE = 4.0;
+export const MAX_FONT_SIZE = 72.0;
+
 // A fresh display with no saved value and no usable reference gets a neutral
 // 100%. The mod ships no table of guesses keyed to physical monitor sizes;
 // every per-display value is learned from the user on that display.
 export const DEFAULT_ZOOM = 1.0;
 
 // Schema of the mod-owned file under the app home (dpi-zoom.json). Versioned
-// so a later release can add fields without breaking older readers.
+// so a later release can add fields without breaking older readers. The
+// optional per-display `fontSize` field was added additively: version-1
+// readers ignore it, and entries written before it existed simply have no
+// font of their own, so no bump or rewrite is needed.
 export const STORE_VERSION = 1;
 
 const GUID_SHAPE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -38,6 +46,12 @@ function validEntry(entry) {
     updatedAt: num(entry.updatedAt) ?? 0,
     source: entry.source === "pin" ? "pin" : "user",
   };
+  // font_size is user-owned per display exactly like zoom, and optional:
+  // entries written before this field existed simply have no fontSize.
+  const fontSize = num(entry.fontSize);
+  if (fontSize != null && fontSize > 0) {
+    out.fontSize = Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, round4(fontSize)));
+  }
   if (typeof entry.guid === "string" && entry.guid) out.guid = entry.guid;
   const dpi = num(entry.dpi);
   if (dpi != null) out.dpi = dpi;
@@ -88,11 +102,27 @@ export function serializeStore(store) {
   return JSON.stringify({ version: STORE_VERSION, displays: normalized.displays }, null, 2) + "\n";
 }
 
-/** Saves a zoom as the current value of one display identity. */
-export function upsertDisplay(store, key, { zoom, source = "user", guid = null, dpi = null, w = null, h = null, note = null, now = 0 }) {
+/**
+ * Saves user-owned values for one display identity. `zoom` and `fontSize`
+ * are independent: a field left null keeps whatever the entry already held
+ * (so capturing a font edit never rewrites the saved zoom, and vice versa);
+ * on a brand-new entry a null zoom drops the write, because zoom is required.
+ */
+export function upsertDisplay(store, key, { zoom = null, fontSize = null, source = null, guid = null, dpi = null, w = null, h = null, note = null, now = 0 } = {}) {
   const next = normalizeStore(store);
   if (!key) return next;
-  const entry = validEntry({ zoom, source, guid, dpi, w, h, note, updatedAt: now });
+  const existing = next.displays[key];
+  const entry = validEntry({
+    zoom: zoom ?? existing?.zoom ?? null,
+    fontSize: fontSize ?? existing?.fontSize ?? null,
+    source: source ?? existing?.source ?? "user",
+    guid: guid ?? existing?.guid ?? null,
+    dpi: dpi ?? existing?.dpi ?? null,
+    w: w ?? existing?.w ?? null,
+    h: h ?? existing?.h ?? null,
+    note: note ?? existing?.note ?? null,
+    updatedAt: now,
+  });
   if (!entry) return next;
   next.displays[key] = entry;
   return next;
@@ -170,11 +200,14 @@ export function migrateLegacyDisplays(table) {
 }
 
 /**
- * Tells a user's zoom edit in settings.json apart from the mod's own write.
- * - observed: the zoom currently held by settings.json (null when unreadable)
- * - lastKnownZoom: the last zoom this process saw in the file (null before the
+ * Tells a user's edit in settings.json apart from the mod's own write.
+ * Generic over any tracked numeric top-level value: the callers run it for
+ * `zoom` and, with their own lastKnown/lastApplied font bookkeeping, for
+ * `font_size` — the parameter names below are the zoom instantiation.
+ * - observed: the value currently held by settings.json (null when unreadable)
+ * - lastKnownZoom: the last value this process saw in the file (null before the
  *   first observation, i.e. right after startup)
- * - lastAppliedZoom: the last zoom the mod itself wrote (persists across
+ * - lastAppliedZoom: the last value the mod itself wrote (persists across
  *   restarts via shared state)
  * Verdicts:
  * - "unknown": no usable number; do nothing
@@ -211,6 +244,13 @@ export function round4(n) {
 
 export const BASE_FONT_SIZE = 14.0;
 
+// Bounds (device px) for the terminal cell implied by a preserved user font.
+// A user-chosen font_size is kept across a display change while the resulting
+// cell stays inside this range; outside it the cell would be too small or too
+// large to render correctly, and the invariant value is written instead.
+export const MIN_CELL_EM = BASE_FONT_SIZE / 2; // 7
+export const MAX_CELL_EM = BASE_FONT_SIZE * 2; // 28
+
 /** Reference zoom at the reference DPI, scaled to another display's DPI. */
 export function computeTarget(refZoom, refDpi, dpi) {
   if (!(refDpi > 0) || !(dpi > 0) || !(refZoom > 0)) return null;
@@ -242,22 +282,57 @@ export function computeEm(fontSize, zoom, dpi) {
 }
 
 /**
+ * Picks the font_size to apply on a settle. Precedence:
+ * 1. the font saved for this display (a captured user edit or a pin);
+ * 2. the invariant value — but only when the current file font is one the
+ *    mod itself wrote (`lastAppliedFont`): a mod-derived number is ours to
+ *    re-derive, so it follows the new zoom/DPI;
+ * 3. otherwise the font already in settings.json is PRESERVED: a number the
+ *    user chose (or a pristine config) is never rewritten just because the
+ *    display changed, unless the cell it implies falls outside
+ *    [MIN_CELL_EM, MAX_CELL_EM] device px, where rendering genuinely needs
+ *    the invariant;
+ * 4. no usable file font at all: the invariant value.
+ */
+export function pickFontSize({ entry = null, zoom, dpi, currentFont = null, lastAppliedFont = null } = {}) {
+  if (entry && typeof entry.fontSize === "number") {
+    return { fontSize: entry.fontSize, fontSource: "user" };
+  }
+  const derived = computeFontSize(zoom, dpi);
+  if (typeof currentFont !== "number" || !Number.isFinite(currentFont) || currentFont <= 0) {
+    return { fontSize: derived, fontSource: "derived" };
+  }
+  const modOwned =
+    typeof lastAppliedFont === "number" &&
+    Number.isFinite(lastAppliedFont) &&
+    Math.abs(currentFont - lastAppliedFont) < 1e-4;
+  if (modOwned) return { fontSize: derived, fontSource: "derived" };
+  const em = computeEm(currentFont, zoom, dpi);
+  const renders = em == null || (em >= MIN_CELL_EM && em <= MAX_CELL_EM);
+  if (renders) return { fontSize: round4(currentFont), fontSource: "preserved" };
+  return { fontSize: derived, fontSource: "derived" };
+}
+
+/**
  * Resolves the target zoom and font_size for the display the window settled on.
- * Precedence:
+ * Zoom precedence:
  * 1. the value saved for this display (a captured user edit or a pin),
  * 2. the auto-detect formula round10(refZoom * refDpi / dpi),
  * 3. the neutral DEFAULT_ZOOM (1.0).
- * The returned `match` names the tier and `how` refines a tier-1 hit:
+ * The returned `match` names the zoom tier and `how` refines a tier-1 hit:
  * "exact" identity, "guid" (resolution drift) or "resolution" (new GUID).
- * font_size always derives from the measured probe DPI, so the terminal cell
- * invariant holds on the display actually in use, not the one remembered.
+ * font_size is user-owned per display like zoom — see `pickFontSize` for its
+ * precedence — and `fontSource` names the tier that answered.
  */
-export function resolveDisplayTarget({ store, guid, dpi, w, h, refZoom, refDpi }) {
+export function resolveDisplayTarget({ store, guid, dpi, w, h, refZoom, refDpi, currentFont = null, lastAppliedFont = null }) {
   const found = findDisplayEntry(store, { guid, dpi, w, h });
   if (found) {
+    const zoom = found.entry.zoom;
+    const font = pickFontSize({ entry: found.entry, zoom, dpi, currentFont, lastAppliedFont });
     return {
-      zoom: found.entry.zoom,
-      fontSize: computeFontSize(found.entry.zoom, dpi),
+      zoom,
+      fontSize: font.fontSize,
+      fontSource: font.fontSource,
       match: "user",
       how: found.how,
       matchedEntry: found.entry,
@@ -266,18 +341,22 @@ export function resolveDisplayTarget({ store, guid, dpi, w, h, refZoom, refDpi }
   }
   const fallbackZoom = computeTarget(refZoom, refDpi, dpi);
   if (fallbackZoom != null) {
+    const font = pickFontSize({ entry: null, zoom: fallbackZoom, dpi, currentFont, lastAppliedFont });
     return {
       zoom: fallbackZoom,
-      fontSize: computeFontSize(fallbackZoom, dpi),
+      fontSize: font.fontSize,
+      fontSource: font.fontSource,
       match: "formula",
       how: null,
       matchedEntry: null,
       displayKey: null,
     };
   }
+  const font = pickFontSize({ entry: null, zoom: DEFAULT_ZOOM, dpi, currentFont, lastAppliedFont });
   return {
     zoom: DEFAULT_ZOOM,
-    fontSize: computeFontSize(DEFAULT_ZOOM, dpi),
+    fontSize: font.fontSize,
+    fontSource: font.fontSource,
     match: "default",
     how: null,
     matchedEntry: null,

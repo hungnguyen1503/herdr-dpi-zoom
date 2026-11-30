@@ -6,11 +6,13 @@ between displays with different Windows DPI scale. On a laptop with a 150%
 px-defined size, font and terminal cell otherwise jumps by 1.5x the moment
 the window straddles the other screen.
 
-Zoom is **yours, per display**. The mod ships no table of guesses keyed to
-monitor sizes — every display starts neutral at 100%. Your own choices are
-what drive it: change `zoom` in `settings.json` while the window sits on a
-display (or run **DPI Zoom: Pin**), and that display remembers your number.
-Moving to another display applies that display's own remembered number.
+Zoom and font size are **yours, per display**. The mod ships no table of
+guesses keyed to monitor sizes — every display starts neutral at 100% and
+keeps the font you chose on it. Your own choices are what drive it: edit
+`zoom` or `font_size` in `settings.json` while the window sits on a display
+(or run **DPI Zoom: Pin**), and that display remembers your numbers. Moving
+to another display applies that display's own remembered values — including
+the font size, which is no longer recomputed out from under you.
 
 ## Why a probe & Fast-Apply Architecture
 
@@ -58,9 +60,9 @@ display onto another.
   "display": "92ad53a4-b389-52ef-afab-a27406d2e276" }
 ```
 
-## Per-Display Zoom Ownership
+## Per-Display Ownership
 
-Each display's zoom lives in the mod-owned file
+Each display's zoom and font size live in the mod-owned file
 `%USERPROFILE%\.config\herdr-app\dpi-zoom.json` (never in `settings.json`,
 which only ever holds the single currently-active value), keyed by display
 identity — GUID + logical resolution + DPI:
@@ -71,6 +73,7 @@ identity — GUID + logical resolution + DPI:
   "displays": {
     "78692035-3a04-52f3-a2bf-1133155ae828@1280x720@144": {
       "zoom": 0.8,
+      "fontSize": 12.0,
       "updatedAt": 1764470000000,
       "source": "user",
       "guid": "78692035-3a04-52f3-a2bf-1133155ae828",
@@ -82,12 +85,19 @@ identity — GUID + logical resolution + DPI:
 }
 ```
 
+`fontSize` is optional: files written by older versions of the mod simply
+have no font of their own, keep working unchanged, and gain the field the
+first time you edit `font_size` or Pin on that display (no migration step,
+no version bump — the field is additive).
+
 `source` records where the value came from: `"user"` (captured from your
 `settings.json` edit) or `"pin"` (saved via **DPI Zoom: Pin**). Both are
 user-owned and take the same precedence; the newest write wins. The structure
 is versioned so future fields can be added without breaking old readers.
 
 ### Precedence when the window settles on a display
+
+**Zoom:**
 
 1. **Your saved value for that display** (exact identity key, else the same
    GUID at the same DPI after a resolution change, else the same DPI +
@@ -98,11 +108,24 @@ is versioned so future fields can be added without breaking old readers.
    or on first probe.
 3. **Neutral default 1.0** when even the reference is unusable.
 
-### Terminal Cell Invariant (Constant Device Pixels)
+**font_size:**
+
+1. **Your saved font for that display** (`fontSize` in the entry — captured
+   from your `settings.json` edit or saved by Pin), reapplied on that display
+   whenever the window settles there.
+2. **The invariant value** — but only when the font currently in
+   `settings.json` is one **the mod itself wrote**: a mod-derived number is
+   the mod's to re-derive, so it follows the new zoom/DPI.
+3. **Otherwise your font stays**: the number already in `settings.json` is
+   preserved across a display change — the mod never rewrites a font it did
+   not write just because the window moved — unless the terminal cell it
+   would render falls outside 7..28 device pixels, where the invariant value
+   is applied instead because the cell genuinely needs it.
+
+### Terminal Cell Invariant (the fallback formula)
 
 Herdr derives terminal cell dimensions from `font_size * zoom * (dpi / 96)`.
-The terminal target is a cell of a constant device-pixel size on every display,
-so the invariant is:
+A constant device-pixel cell on every display is the invariant:
 
 ```
 font_size * zoom * dpi / 96 = 14
@@ -115,31 +138,35 @@ font_size = round4(14 * 96 / (zoom * dpi))
 ```
 
 The 14 is what `font_size = 14.0` gives at `zoom = 1.0` on a 96 dpi display;
-`dpi` unknown (null or 0) is treated as 96. `font_size` is always recomputed
-from the measured DPI of the display in use, never from the remembered one.
+`dpi` unknown (null or 0) is treated as 96. Since 2.1.0 the invariant is the
+**fallback**, not the law: your per-display font outranks it, and a display
+change alone never overrides your number.
 
-- 96 dpi display, your zoom 1.0 -> `font_size = 14.0` (cell = 14 px)
-- 144 dpi display, your zoom 0.8 -> `font_size = 11.6667` (11.6667 * 0.8 * 1.5 = 14)
+- 96 dpi display, your zoom 1.0 -> invariant `font_size = 14.0` (cell = 14 px)
+- 144 dpi display, your zoom 0.8 -> invariant `11.6667` (11.6667 * 0.8 * 1.5 = 14)
+- …but your saved 12.0 on that laptop stays 12.0 after a round trip.
 
 Both values are spliced atomically in one CAS write to `settings.json`.
 
 ## Learning Your Choices (User-Edit Capture)
 
 The mod distinguishes *your* writes to `settings.json` from its own by
-tracking transitions of the file's `zoom` value:
+tracking transitions — **independently for `zoom` and for `font_size`**, each
+with its own pair of references:
 
-- `lastKnownZoom` — the zoom the mod last saw in the file this session.
-- `lastApplied` — the last zoom the mod itself wrote (persisted across
-  restarts in shared state).
+- `lastKnownZoom` / `lastKnownFont` — the values the mod last saw in the file
+  this session.
+- `lastApplied` / `lastFontSize` — the last values the mod itself wrote
+  (persisted across restarts in shared state).
 
-Verdicts (`classifyZoomChange` in `zoom.js`):
+Verdicts (`classifyZoomChange` in `zoom.js`, run once per tracked value):
 
 | Observation | Verdict | Action |
 | --- | --- | --- |
 | File unchanged | `same` | nothing |
-| File moved to exactly `lastApplied` | `self-write` | it was the mod's own CAS write; not captured |
-| File moved elsewhere, mid-session | `user-edit` | saved as the current display's value, `source: "user"` |
-| First observation, file equals `lastApplied` | `init` | previous session's carry-over; not captured |
+| File moved to exactly the last applied value | `self-write` | it was the mod's own CAS write; not captured |
+| File moved elsewhere, mid-session | `user-edit` | saved as the current display's value (zoom or font, whichever moved), `source: "user"` |
+| First observation, file equals the last applied value | `init` | previous session's carry-over; not captured |
 | First observation, file differs | `startup-edit` | an edit made while the app was closed — captured, **unless** the number already belongs to another saved display (a cross-session window move), in which case it is a leftover and left alone |
 
 An edit observed before the display identity is known (e.g. `window.json`
@@ -148,6 +175,12 @@ at the same DPI. Two independent observers run the same classification: the
 settle probe triggered by the resize your edit causes, and a 500 ms settings
 poll — whichever sees the transition first records it, the other sees
 `same`, so a single edit is never recorded twice.
+
+**On first use** nothing is saved yet, so nothing is overridden: your zoom is
+auto-detected per the formula above, and your `font_size` simply stays where
+it is. The moment you edit either value on a display (or Pin), that display
+remembers it and your numbers are what get reapplied after every move from
+then on.
 
 Deliberate limits: an edit that lands on exactly the value the mod last
 wrote is indistinguishable from the mod's own write and is not captured;
@@ -204,8 +237,8 @@ it cannot parse.
 | --- | --- | --- |
 | DPI Zoom: Toggle | `dpi-zoom.toggle` | Enables/disables compensation; persisted in shared state |
 | DPI Zoom: Recalibrate | `dpi-zoom.recalibrate` | Re-baselines detection: the current display's DPI and zoom become the auto-detect reference |
-| DPI Zoom: Pin | `dpi-zoom.pin` | Saves the current zoom as this display's own value in `dpi-zoom.json` (`source: "pin"`) |
-| DPI Zoom: Status | `dpi-zoom.status` | Triggers a probe and reports DPI, the display's saved value and its source, the reference, and the enabled flag |
+| DPI Zoom: Pin | `dpi-zoom.pin` | Saves the current zoom **and** font size as this display's own values in `dpi-zoom.json` (`source: "pin"`) |
+| DPI Zoom: Status | `dpi-zoom.status` | Triggers a probe and reports DPI, the display's saved zoom and font (or "auto (invariant)") and their source, the reference, and the enabled flag |
 
 ## Manual Installation
 
@@ -236,7 +269,7 @@ herdr-app check .
 
 Expected: exits 0 and prints `check passed`.
 
-Unit test suite (53 tests):
+Unit test suite (60 tests):
 
 ```powershell
 node --test tests\dpi-zoom.test.mjs
@@ -245,6 +278,9 @@ node --test tests\dpi-zoom.test.mjs
 Covers:
 - Dual-key CAS writer preserving CRLF/LF, indentation, integer values
 - Terminal cell font size calculation for the constant-cell invariant (font_size * zoom * dpi/96 = 14)
+- Per-display font ownership: a saved font survives cross-display moves, the invariant only re-derives the mod's own writes, a user font is preserved unless the cell would render badly
+- Edit capture independence: a font edit keeps the saved zoom and vice versa; the mod's own font write is never captured
+- Store forward/backward compatibility: old files without `fontSize` parse, round-trip, and gain the field on demand
 - Per-display identity keys, versioned store round-trip, corrupt-file refusal
 - Precedence: saved user value wins over formula; neutral 1.0 without a reference
 - Per-display isolation and stale-GUID bypass (saved DPI disagrees with probe)
