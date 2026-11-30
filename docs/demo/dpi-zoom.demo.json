@@ -39,7 +39,7 @@
     },
     {
       "lines": [
-        "$ dpi-zoom status",
+        "$ ",
         "",
         "  dpi         96   reference dpi 144 (display-1)",
         "  saved       zoom 1.2 · font 11.67 · source: user",
