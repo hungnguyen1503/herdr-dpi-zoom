@@ -1,0 +1,32 @@
+{
+  "version": "2.0.0",
+  "place": "none",
+  "focusable": false,
+  "title": "DPI Zoom",
+  "palette": [
+    {
+      "title": "DPI Zoom: Toggle",
+      "command": "dpi-zoom.toggle",
+      "about": "Enable or disable automatic zoom compensation when the window crosses displays with different DPI",
+      "words": "dpi scale monitor zoom display"
+    },
+    {
+      "title": "DPI Zoom: Recalibrate",
+      "command": "dpi-zoom.recalibrate",
+      "about": "Re-baseline detection: make the current display's DPI and zoom the reference for the auto-detect fallback",
+      "words": "dpi scale monitor zoom reset reference baseline"
+    },
+    {
+      "title": "DPI Zoom: Pin",
+      "command": "dpi-zoom.pin",
+      "about": "Save the current zoom as this display's own value, so it is reapplied on this display instead of auto-detected",
+      "words": "dpi scale monitor zoom pin save display own"
+    },
+    {
+      "title": "DPI Zoom: Status",
+      "command": "dpi-zoom.status",
+      "about": "Probe the window's DPI and report this display's saved zoom and its source, the fallback reference, and state",
+      "words": "dpi scale monitor zoom status"
+    }
+  ]
+}
